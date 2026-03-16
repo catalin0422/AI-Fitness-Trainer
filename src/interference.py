@@ -1,22 +1,40 @@
 import cv2
 import mediapipe as mp
 import numpy as np
-import pandas as pd
+import os
 import pickle
+from tensorflow.keras.models import load_model
 
-# 1. Load the smart model
-with open('../models/body_language.pkl', 'rb') as f:
-    model = pickle.load(f)
+# --- 1. SETUP ---
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(SCRIPT_DIR)
+MODEL_PATH = os.path.join(ROOT_DIR, 'models', 'fitness_lstm.keras')
+LABEL_PATH = os.path.join(ROOT_DIR, 'models', 'labels.pkl')
 
-# 2. Initialize MediaPipe
+model = load_model(MODEL_PATH)
+with open(LABEL_PATH, 'rb') as f:
+    labels = list(pickle.load(f))
+
 mp_holistic = mp.solutions.holistic
 mp_drawing = mp.solutions.drawing_utils
-capture = cv2.VideoCapture(0)  # Try 0, 1, or 2
+capture = cv2.VideoCapture(2)
 
-# --- 3. SMART COUNTER VARIABLES ---
+
+# --- 2. MATH UTILITY ---
+def calculate_angle(a, b, c):
+    a, b, c = np.array(a), np.array(b), np.array(c)
+    radians = np.arctan2(c[1] - b[1], c[0] - b[0]) - np.arctan2(a[1] - b[1], a[0] - b[0])
+    angle = np.abs(radians * 180.0 / np.pi)
+    if angle > 180.0: angle = 360 - angle
+    return angle
+
+
+# --- 3. STATE VARIABLES ---
+sequence = []
 counter = 0
-current_stage = None  # 'Up' or 'Down'
-last_prediction = ""
+current_stage = None
+form_is_good_this_rep = True
+current_exercise = "Detecting..."
 
 with mp_holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=0.5) as holistic:
     while capture.isOpened():
@@ -26,60 +44,84 @@ with mp_holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=
         image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         results = holistic.process(image)
 
-        try:
-            # Extract landmarks and predict class
-            pose = results.pose_landmarks.landmark
-            pose_row = list(np.array([[lan.x, lan.y, lan.z, lan.visibility] for lan in pose]).flatten())
-
-            X = pd.DataFrame([pose_row])
-            body_language_class = model.predict(X)[0]
-            body_language_prob = model.predict_proba(X)[0]
-            prob = round(body_language_prob[np.argmax(body_language_prob)], 2)
-
-            # --- SMART LOGIC: COUNTER + VALIDATION ---
-            # We only change stages if the form is "Correct"
-            if body_language_class == 'Correct_Down':
-                current_stage = "down"
-
-            elif body_language_class == 'Correct_Up' and current_stage == 'down':
-                current_stage = "up"
-                counter += 1
-                print(f"Rep Counted: {counter}")
-
-            # --- UI FEEDBACK ---
-            # If "Incorrect" is detected anywhere, turn the UI red
-            if "Incorrect" in body_language_class:
-                color = (0, 0, 255)
-                msg = "WARNING: FIX FORM"
-            else:
-                color = (0, 255, 0)
-                msg = "FORM: GOOD"
-
-            # Render UI Dashboard
-            cv2.rectangle(frame, (0, 0), (640, 70), color, -1)
-
-            # Show Reps
-            cv2.putText(frame, f"REPS: {counter}", (10, 50),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3, cv2.LINE_AA)
-
-            # Show Form Status
-            cv2.putText(frame, msg, (300, 50),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2, cv2.LINE_AA)
-
-            # Show raw prediction for debugging
-            cv2.putText(frame, f"CLASS: {body_language_class} ({prob})", (10, 100),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
-
-        except Exception as e:
-            pass
-
         if results.pose_landmarks:
-            mp_drawing.draw_landmarks(frame, results.pose_landmarks, mp_holistic.POSE_CONNECTIONS)
+            landmarks = results.pose_landmarks.landmark
 
-        cv2.imshow('AI Pro-Trainer', frame)
+            # --- 4. PREGĂTIRE DATE & AI ---
+            coords = list(np.array([[lan.x, lan.y, lan.z, lan.visibility] for lan in landmarks]).flatten())
+            sequence.append(coords)
+            sequence = sequence[-30:]
 
-        if cv2.waitKey(10) & 0xFF == ord('q'):
-            break
+            is_incorrect = False
+            prob = 0
+            angle = 0
+            up_thresh, down_thresh = 0, 0
+
+            if len(sequence) == 30:
+                X = np.expand_dims(sequence, axis=0)
+                X_centered = X - X[:, :, :1]  # Normalizare
+
+                prediction = model.predict(X_centered, verbose=0)[0]
+                current_class = labels[np.argmax(prediction)]
+                prob = np.max(prediction)
+
+                # Verifică dacă forma este proastă
+                if "Incorrect" in current_class and prob > 0.45:
+                    is_incorrect = True
+                    form_is_good_this_rep = False
+
+                # --- 5. SMART EXERCISE SWITCHING ---
+                if "Curl" in current_class:
+                    current_exercise = "BICEP CURLS"
+                    # Calculăm unghiul cotului
+                    s = [landmarks[11].x, landmarks[11].y]  # Umăr
+                    e = [landmarks[13].x, landmarks[13].y]  # Cot
+                    w = [landmarks[15].x, landmarks[15].y]  # Încheietură
+                    angle = calculate_angle(s, e, w)
+                    up_thresh, down_thresh = 30, 160
+
+                elif "Squat" in current_class:
+                    current_exercise = "SQUATS"
+                    # Calculăm unghiul genunchiului
+                    h = [landmarks[23].x, landmarks[23].y]  # Șold
+                    k = [landmarks[25].x, landmarks[25].y]  # Genunchi
+                    a = [landmarks[27].x, landmarks[27].y]  # Gleznă
+                    angle = calculate_angle(h, k, a)
+                    up_thresh, down_thresh = 95, 160  # La squat, "sus" e 160+ (drept), "jos" e 95 (îndoit)
+
+                # --- 6. UNIFIED REP COUNTER ---
+                # Atenție: La genuflexiuni, mecanica este inversă față de flexii
+                if current_exercise == "BICEP CURLS":
+                    if angle > down_thresh:
+                        if current_stage != "down": form_is_good_this_rep = True
+                        current_stage = "down"
+                    if angle < up_thresh and current_stage == 'down':
+                        if form_is_good_this_rep: counter += 1
+                        current_stage = "up"
+
+                elif current_exercise == "SQUATS":
+                    if angle < down_thresh:  # Când te lași în jos
+                        if current_stage != "down": form_is_good_this_rep = True
+                        current_stage = "down"
+                    if angle > up_thresh and current_stage == 'down':  # Când te ridici
+                        if form_is_good_this_rep: counter += 1
+                        current_stage = "up"
+
+            # --- 7. UI PROFESIONAL ---
+            ui_color = (0, 0, 255) if is_incorrect else (0, 255, 0)
+            status_msg = "WARNING: BAD FORM" if is_incorrect else "FORM: EXCELLENT"
+
+            cv2.rectangle(frame, (0, 0), (640, 80), ui_color, -1)
+            cv2.putText(frame, f"REPS: {counter} | {current_exercise}", (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 1,
+                        (255, 255, 255), 3)
+            cv2.putText(frame, status_msg, (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+
+            # Rep Integrity Indicator
+            integrity_color = (0, 255, 0) if form_is_good_this_rep else (0, 0, 255)
+            cv2.circle(frame, (600, 40), 15, integrity_color, -1)
+
+        cv2.imshow('AI Multi-Trainer', frame)
+        if cv2.waitKey(10) & 0xFF == ord('q'): break
 
 capture.release()
 cv2.destroyAllWindows()
